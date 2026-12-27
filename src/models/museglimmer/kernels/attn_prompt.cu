@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -513,10 +514,9 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         }
     };
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-    float sc[NK][4] = {};
-    // 8.9: no TMA or mbarriers; the active consumer warps stage each tile cooperatively with 16-byte cp.async into
-    // two fp16 stages (a raw stage then converts it for int8/E4M3) and meet at a named barrier between steps. The
-    // arithmetic is the TMA path's: the same swizzled stage layout, the same fragments and order.
+    // 8.9: no TMA or mbarriers; the active consumer warps stage each tile cooperatively with flattened 16-byte cp.async
+    // into two fp16 stages (double-buffered for direct fp16 so tile i+1's copy overlaps both QK and softmax+PV).
+    // The arithmetic is the TMA path's: the same swizzled stage layout, the same fragments and order.
     const unsigned acount = (unsigned) (active * 32);
     const int atid = wp * 32 + lane;
     const auto convert_ada = [&](const uint8_t* raw, __half* kt, int x0, int step) {
@@ -560,32 +560,48 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 *reinterpret_cast<uint4*>(kt + part * kKeys * HD + sw<kKeys>(rr, 8 * c)) = out;
             }
         };
-    const auto stage_tile = [&](int tile, int st) {
-        const int64_t pos_end = a.pos0 + rows;
-        const int64_t cells = cache.cap < pos_end ? cache.cap : pos_end;
-        const int c0 = cell0(tile);
-        if constexpr (C::kDirect) {
+    if constexpr (C::kDirect) {
+        const auto issue_tile = [&](int tile, int st) {
+            const int64_t pos_end = a.pos0 + rows;
+            const int64_t cells = cache.cap < pos_end ? cache.cap : pos_end;
+            const int c0 = cell0(tile);
             uint8_t* stg = sm + st * C::kStage;
+            constexpr int kPce = HD / 8;
 #pragma unroll
             for (int part = 0; part < 2; ++part) {
                 const uint8_t* base = static_cast<const uint8_t*>(part ? cache.v : cache.k);
                 const int64_t stride = part ? cache.vcs : cache.cs;
                 uint8_t* dst = stg + part * kKeys * HD * 2;
-                for (int r = 0; r < kKeys; ++r) {
+                for (int x = atid; x < kKeys * kPce; x += active * 32) {
+                    const int r = x / kPce, pce = x - r * kPce;
                     const int64_t cell = c0 + r;
                     const bool ok = cell < cells;
                     const uint8_t* row = base + (ok ? cell : 0) * stride + (int64_t) h * HD * 2;
-                    for (int pce = atid; pce < HD / 8; pce += active * 32) {
-                        const int hb = pce >> 3, pi = pce & 7;
-                        cp_async16z(dst + hb * kKeys * 128 + r * 128 + ((pi ^ (r & 7)) << 4), row + pce * 16, ok);
-                    }
+                    const int hb = pce >> 3, pi = pce & 7;
+                    cp_async16z(dst + hb * kKeys * 128 + r * 128 + ((pi ^ (r & 7)) << 4), row + pce * 16, ok);
                 }
             }
             asm volatile("cp.async.commit_group;\n" ::: "memory");
+        };
+        const auto wait_tile = [&]() {
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-            __threadfence_block();
             bar_active(acount);
-        } else {
+        };
+        issue_tile(t0, 0);
+        wait_tile();
+        for (int i = 0; t0 + i <= t1; ++i) {
+            const int st = i & 1, tile = t0 + i;
+            if (tile < t1) issue_tile(tile + 1, st ^ 1);
+            float sc[NK][4] = {};
+            qk(keys_of(st), sc);
+            soft_pv(tile, sc, keys_of(st) + kKeys * HD);
+            if (tile < t1) wait_tile();
+        }
+    } else {
+        const auto stage_tile = [&](int tile, int st) {
+            const int64_t pos_end = a.pos0 + rows;
+            const int64_t cells = cache.cap < pos_end ? cache.cap : pos_end;
+            const int c0 = cell0(tile);
             uint8_t* raw = sm + C::kRawAt;
 #pragma unroll
             for (int part = 0; part < 2; ++part) {
@@ -614,28 +630,18 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             }
             asm volatile("cp.async.commit_group;\n" ::: "memory");
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-            __threadfence_block();
             bar_active(acount);
             convert_ada(raw, reinterpret_cast<__half*>(sm + st * C::kStage), atid, active * 32);
-            __threadfence_block();
             bar_active(acount);
+        };
+        for (int i = 0; t0 + i <= t1; ++i) {
+            const int tile = t0 + i;
+            stage_tile(tile, 0);
+            float sc[NK][4] = {};
+            qk(keys_of(0), sc);
+            soft_pv(tile, sc, keys_of(0) + kKeys * HD);
+            if (tile < t1) bar_active(acount);
         }
-    };
-    stage_tile(t0, 0);
-    qk(keys_of(0), sc);
-    for (int i = 0; t0 + i <= t1; ++i) {
-        const int st = i & 1, tile = t0 + i;
-        float sn[NK][4] = {};
-        if (tile < t1) {
-            stage_tile(tile + 1, st ^ 1);
-            qk(keys_of(st ^ 1), sn);
-        }
-        soft_pv(tile, sc, keys_of(st) + kKeys * HD, nullptr);
-        bar_active(acount);   // every warp's reads of the stage before the next tile's copies reuse it
-#pragma unroll
-        for (int x = 0; x < NK; ++x)
-#pragma unroll
-            for (int y = 0; y < 4; ++y) sc[x][y] = sn[x][y];
     }
 #else
     if constexpr (kPipe) {
@@ -942,7 +948,11 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     const size_t ada_wide = (size_t) a.sh.n_kv * HD * 2;
     const bool ada_slabs = p.stage_state != nullptr && (size_t) ada_cells * ada_wide > p.stage_bytes;
     const bool ada_stream = !p.host_vmm && p.kv_type != KvType::F8 && rows >= 128 && (int64_t) p.pos0 + rows >= 4096 && !ada_slabs;
-    if (ada_stream) {
+    static const bool use_sm89_stream = [] {
+        const char* v = std::getenv("BASALT_ATTN_SM89_STREAM");
+        return !(v && v[0] == '0');
+    }();
+    if (use_sm89_stream && ada_stream) {
         const auto run = [&](auto kf, auto keys) {
             if (!launch_ada_stream<kf()>(a, rows, G, p.stage_k, p.stage_v, p.stage_bytes, st)) launch_ada<kf(), keys()>(a, rows, G, st);
         };
@@ -956,7 +966,44 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     }
 #endif
     const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
-    if (p.kv_type == KvType::F16) {
+    static int cc_major[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    if (cc_major[dev] == 0) {
+        int maj = 9;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            maj = 9;
+        }
+        cc_major[dev] = maj;
+    }
+    const bool ada = cc_major[dev] < 9;
+    if (ada) {
+        if (p.kv_type == KvType::F16) {
+            if (!try_launch_staged<F16, 48, 2>(p, a, rows, G, st)) launch<F16, 48, 2>(a, rows, G, st);
+        } else if (p.kv_type == KvType::I8) {
+            if (expand_fp16) {
+                if (!try_launch_staged<I8, 32, 2>(p, a, rows, G, st)) launch<I8, 32, 2, 1>(a, rows, G, st);
+            } else if (!p.host_vmm || !try_launch_raw_staged<I8, 32, 2, 1>(p, a, rows, G, st)) {
+                if (!p.host_vmm || !try_launch_staged<I8, 32, 2>(p, a, rows, G, st)) launch<I8, 32, 2, 1>(a, rows, G, st);
+            }
+        } else if (p.kv_type == KvType::N4) {
+            if (expand_fp16) {
+                if (!try_launch_staged<N4, 32, 2>(p, a, rows, G, st)) launch<N4, 32, 2, 1>(a, rows, G, st);
+            } else if (!p.host_vmm || !try_launch_raw_staged<N4, 32, 2, 1>(p, a, rows, G, st)) {
+                if (!p.host_vmm || !try_launch_staged<N4, 32, 2>(p, a, rows, G, st)) launch<N4, 32, 2, 1>(a, rows, G, st);
+            }
+        } else {
+            if (expand_fp16) {
+                if (!try_launch_staged<F8, 48, 2>(p, a, rows, G, st)) launch<F8, 48, 2, 1>(a, rows, G, st);
+            } else if (!p.host_vmm || !try_launch_raw_staged<F8, 48, 2, 1>(p, a, rows, G, st)) {
+                if (!p.host_vmm || !try_launch_staged<F8, 48, 2>(p, a, rows, G, st)) launch<F8, 48, 2, 1>(a, rows, G, st);
+            }
+        }
+    } else if (p.kv_type == KvType::F16) {
         if (!try_launch_staged<F16, 48, 4>(p, a, rows, G, st)) launch<F16, 48, 4>(a, rows, G, st);
     } else if (p.kv_type == KvType::I8) {
         // A pair of positions needs one block per KV head, even for a final unpaired position.
