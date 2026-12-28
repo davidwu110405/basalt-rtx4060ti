@@ -234,6 +234,7 @@ size_t al256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
 // Matrices of one type in the original basis: matrix m's row r is dst row (r * row_mul + row_add), n_in values, laid
 // out as one flat list of (input block, output block) tiles.
+template <bool FP8_OUT = false>
 void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     int base = 0;
     for (int i = 0; i < nm; ++i) {
@@ -250,14 +251,14 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
         const int n = cpu::stq_pair_n(type);
         const PairRow r = kPairRows[(n - cpu::kStqPairMinN) / 2];
         const DqPair p{n, (1u << cpu::stq_pair_window(type)) - 1u, r.mult, r.mask0, pair_mask1_rot3(r)};
-        exl3_dequant_pair_kernel<<<(unsigned) base, kDqT, 0, s>>>(a, p);
+        exl3_dequant_pair_kernel<FP8_OUT><<<(unsigned) base, kDqT, 0, s>>>(a, p);
         check("exl3 dequantizer");
         return;
     }
     switch (cpu::exl3_k2(type)) {
-#define X(K2)                                                                                 \
-    case K2:                                                                                  \
-        exl3_dequant_kernel<K2><<<(unsigned) base, kDqT, 0, s>>>(a);                           \
+#define X(K2)                                                                                       \
+    case K2:                                                                                        \
+        exl3_dequant_kernel<K2, FP8_OUT><<<(unsigned) base, kDqT, 0, s>>>(a);                       \
         break;
         EXL3_RATES(X)
 #undef X

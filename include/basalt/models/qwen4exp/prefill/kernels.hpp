@@ -104,6 +104,9 @@ void route_count(const int32_t* ids, int64_t n, uint32_t* hist, int n_expert, vo
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
+/// Interleaved BF16 gate/up scaled by xs_scale[r] -> silu(g)*u -> per-row E4M3 FP8 h_fp8[r, FF] + h_scale[r].
+void swiglu_interleaved_bf16_to_fp8(const uint16_t* gu_bf16, const float* xs_scale, uint8_t* h_fp8, float* h_scale,
+                                    int64_t n, void* stream);
 /// fp16(silu(g[n, r]) * u[n, r]) of BF16 rows g and u (saturated) as the rows of an int8 plane (prefill/i8_gemm.hpp; the shared expert or a
 /// dense FFN, gate and up separate; `width` 0: the expert width, else a multiple of 4), as i8::quantize of the FP16 rows.
 void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width = 0);
@@ -115,6 +118,9 @@ void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream);
 /// Gather rows: dst16[i, :] = x16[src[i], :] (n rows of `width` BF16).
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
+/// Gather FP16 rows x16[src[i], :] and quantize per-row to E4M3 FP8 dst_fp8[i, :] + scales[i] = amax / 448.
+void gather_rows_fp8(const uint16_t* x16, const int32_t* src, uint8_t* dst_fp8, float* scales, int64_t n,
+                     int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_j w[t, j] * D[slot[t, j], :] over the k picks
 void moe_combine(const float* D, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream);
@@ -126,6 +132,9 @@ void moe_combine_peer(const float* D, const int32_t* slot, const float* w, const
 /// moe_combine over BF16 slot rows D16 (k 8 or 10)
 void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream);
+/// moe_combine over BF16 slot rows D16 with per-slot FP32 scale dm_scale[slot] (k 8 or 10).
+void moe_combine16_scaled(const uint16_t* D16, const float* dm_scale, const int32_t* slot, const float* w,
+                          const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream);
 /// TP=2, each rank holding half of a row's columns: an int8 plane as one card's (the full row's amax, buf 2n + 4
 /// floats, `ex` summing it across the ranks): swiglu_pair_i8's, and the FP16 rows' (the attention epilogue's bits)
 void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width,

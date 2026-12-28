@@ -7,8 +7,10 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::prefill {
@@ -48,7 +50,48 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
             else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
         }
     } else {
-        gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+        stq_fp8_l = false;
+        static const bool fp8_env = [] {
+            const char* v = std::getenv("BASALT_QWEN4_EXPERT_FP8");
+            return !(v && v[0] == '0');
+        }();
+        static int cc_sm89[16] = {};
+        if (fp8_env && !use_mmq && !mx8_l && lay.native && rows_cpu == 0 && !ppc && m.tp_sync == nullptr &&
+            !chunk.expert_steps && (N % 16) == 0 && (FF % 16) == 0 && !order.empty() && m.Xs != nullptr &&
+            m.Hh != nullptr && m.GU != nullptr && m.Dm != nullptr) {
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+                (void) cudaGetLastError();
+                dev = 0;
+            }
+            if (cc_sm89[dev] == 0) {
+                int maj = 0, min = 0;
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+                cc_sm89[dev] = (maj == 8 && min == 9) ? 1 : -1;
+            }
+            if (cc_sm89[dev] == 1) {
+                bool all_ok = true;
+                for (int32_t e : order) {
+                    const int gt = lay.gu_type(l, e), dt = lay.d_type(l, e);
+                    if (!(basalt::kernels::cpu::exl3_supported(gt) || basalt::kernels::cpu::stq_pair_supported(gt)) ||
+                        !(basalt::kernels::cpu::exl3_supported(dt) || basalt::kernels::cpu::stq_pair_supported(dt))) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                stq_fp8_l = all_ok;
+            }
+        }
+        if (stq_fp8_l) {
+            const int64_t tk = T * K;
+            const size_t xs_scale_off = (((size_t) tk * (size_t) N + 255) & ~(size_t) 255);
+            uint8_t* xs_fp8 = reinterpret_cast<uint8_t*>(m.Xs);
+            float* xs_scale = reinterpret_cast<float*>(xs_fp8 + xs_scale_off);
+            gather_rows_fp8(m.mixed_h, m.src_dev, xs_fp8, xs_scale, tk, N, m.cs);
+        } else {
+            gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+        }
     }
     return true;
 }

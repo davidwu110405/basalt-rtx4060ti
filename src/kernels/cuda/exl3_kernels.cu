@@ -543,6 +543,45 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
 }
 
+void exl3_dequant_gu_fp8_multi(const NativeExpertLayout& L, const void* const* blobs, uint8_t* const* dst, int n,
+                               void* stream) {
+    if (n <= 0) return;
+    n = std::min(n, kDqBatch);
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    DqArgs a{};
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* b = (const uint8_t*) blobs[i];
+        const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
+        for (int mat = 0; mat < 2; ++mat) {
+            DqMat& M = a.m[2 * i + mat];
+            M.w = (const uint32_t*) (b + (mat ? L.up_off : 0));
+            M.suh = vec + (mat ? ne + nf : 0);
+            M.svh = vec + ne + (mat ? ne + nf : 0);
+            M.dst = reinterpret_cast<uint16_t*>(dst[i]);
+            M.n_in = ne; M.n_out = nf; M.row_mul = 2; M.row_add = mat;
+        }
+    }
+    dequant_matrices<true>(L.gu_type, a, 2 * n, (cudaStream_t) stream);
+}
+
+void exl3_dequant_down_fp8_multi(const NativeExpertLayout& L, const void* const* blobs, uint8_t* const* dst, int n,
+                                 void* stream) {
+    if (n <= 0) return;
+    n = std::min(n, kDqBatch);
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    DqArgs a{};
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* b = (const uint8_t*) blobs[i];
+        const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf)) + 2 * (ne + nf);
+        DqMat& M = a.m[i];
+        M.w = (const uint32_t*) (b + L.down_off);
+        M.suh = vec; M.svh = vec + nf;
+        M.dst = reinterpret_cast<uint16_t*>(dst[i]);
+        M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
+    }
+    dequant_matrices<true>(L.d_type, a, n, (cudaStream_t) stream);
+}
+
 void exl3_dequant_mat_f16_multi(int type, int64_t n_in, int64_t n_out, size_t mat_off, size_t suh_off,
                                size_t svh_off, const void* const* blobs, uint16_t* const* dst, int n, void* stream) {
     if (n <= 0) return;

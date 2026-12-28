@@ -36,6 +36,66 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     const float g = gu[r * 2 * FF + 2 * k], u = gu[r * 2 * FF + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
+__global__ void __launch_bounds__(128) swiglu_il_bf16_fp8_kernel(const uint16_t* __restrict__ gu,
+                                                                 const float* __restrict__ xs_scale,
+                                                                 uint8_t* __restrict__ h_fp8,
+                                                                 float* __restrict__ h_scale) {
+    __shared__ float red[4];
+    const int64_t r = blockIdx.x;
+    const float sx = xs_scale[r];
+    const uint16_t* row = gu + r * 2 * FF;
+    if constexpr (FF == 512) {
+        const int64_t k = (int64_t) threadIdx.x * 4;
+        const uint4 raw = *reinterpret_cast<const uint4*>(row + 2 * k);
+        const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+        float hv[4];
+        float m = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float g = bfv((uint16_t) (w[j] & 0xffffu)) * sx;
+            const float u = bfv((uint16_t) (w[j] >> 16)) * sx;
+            const float h = g / (1.0f + __expf(-g)) * u;
+            hv[j] = h;
+            m = fmaxf(m, fabsf(h));
+        }
+        const float amax = i8::block_amax<128>(m, red);
+        const float inv = amax > 0.0f ? (448.0f / amax) : 0.0f;
+        uint8_t q[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) q[j] = __nv_cvt_float_to_fp8(hv[j] * inv, __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<uint32_t*>(h_fp8 + r * FF + k) =
+            (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
+        if (threadIdx.x == 0) h_scale[r] = amax > 0.0f ? (amax * (1.0f / 448.0f)) : 0.0f;
+    } else {
+        float m = 0.0f;
+        for (int64_t k = threadIdx.x * 4; k < FF; k += 128 * 4) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(row + 2 * k);
+            const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float g = bfv((uint16_t) (w[j] & 0xffffu)) * sx;
+                const float u = bfv((uint16_t) (w[j] >> 16)) * sx;
+                m = fmaxf(m, fabsf(g / (1.0f + __expf(-g)) * u));
+            }
+        }
+        const float amax = i8::block_amax<128>(m, red);
+        const float inv = amax > 0.0f ? (448.0f / amax) : 0.0f;
+        for (int64_t k = threadIdx.x * 4; k < FF; k += 128 * 4) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(row + 2 * k);
+            const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+            uint8_t q[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float g = bfv((uint16_t) (w[j] & 0xffffu)) * sx;
+                const float u = bfv((uint16_t) (w[j] >> 16)) * sx;
+                q[j] = __nv_cvt_float_to_fp8(g / (1.0f + __expf(-g)) * u * inv, __NV_SATFINITE, __NV_E4M3);
+            }
+            *reinterpret_cast<uint32_t*>(h_fp8 + r * FF + k) =
+                (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
+        }
+        if (threadIdx.x == 0) h_scale[r] = amax > 0.0f ? (amax * (1.0f / 448.0f)) : 0.0f;
+    }
+}
 template <int KT, bool PEER_ACC>
 __device__ __forceinline__ void moe_combine_stage(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                                   const float* __restrict__ w, const uint16_t* __restrict__ shared,
@@ -63,6 +123,66 @@ __device__ __forceinline__ void moe_combine_stage(const float* __restrict__ Dm, 
         }
     }
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
+__global__ void __launch_bounds__(256) gather_rows_fp8_kernel(const uint16_t* __restrict__ x,
+                                                              const int32_t* __restrict__ src,
+                                                              uint8_t* __restrict__ dst,
+                                                              float* __restrict__ scales, int64_t width) {
+    __shared__ float red[8];
+    const int64_t r = blockIdx.x;
+    const uint16_t* row = x + (int64_t) src[r] * width;
+    uint8_t* out = dst + r * width;
+    if (width == 2048) {
+        const int64_t c = (int64_t) threadIdx.x * 8;
+        const uint4 raw = *reinterpret_cast<const uint4*>(row + c);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+        float v[8];
+        float m = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(h2[j]);
+            v[2 * j] = f.x;
+            v[2 * j + 1] = f.y;
+            m = fmaxf(m, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+        const float amax = i8::block_amax<256>(m, red);
+        const float inv = amax > 0.0f ? (448.0f / amax) : 0.0f;
+        uint8_t q[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) q[j] = __nv_cvt_float_to_fp8(v[j] * inv, __NV_SATFINITE, __NV_E4M3);
+        const uint32_t lo = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
+        const uint32_t hi = (uint32_t) q[4] | ((uint32_t) q[5] << 8) | ((uint32_t) q[6] << 16) | ((uint32_t) q[7] << 24);
+        *reinterpret_cast<uint2*>(out + c) = make_uint2(lo, hi);
+        if (threadIdx.x == 0) scales[r] = amax > 0.0f ? (amax * (1.0f / 448.0f)) : 0.0f;
+    } else {
+        float m = 0.0f;
+        for (int64_t c = threadIdx.x * 8; c < width; c += 256 * 8) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(row + c);
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(h2[j]);
+                m = fmaxf(m, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+        const float amax = i8::block_amax<256>(m, red);
+        const float inv = amax > 0.0f ? (448.0f / amax) : 0.0f;
+        for (int64_t c = threadIdx.x * 8; c < width; c += 256 * 8) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(row + c);
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+            uint8_t q[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(h2[j]);
+                q[2 * j] = __nv_cvt_float_to_fp8(f.x * inv, __NV_SATFINITE, __NV_E4M3);
+                q[2 * j + 1] = __nv_cvt_float_to_fp8(f.y * inv, __NV_SATFINITE, __NV_E4M3);
+            }
+            const uint32_t lo = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
+            const uint32_t hi = (uint32_t) q[4] | ((uint32_t) q[5] << 8) | ((uint32_t) q[6] << 16) | ((uint32_t) q[7] << 24);
+            *reinterpret_cast<uint2*>(out + c) = make_uint2(lo, hi);
+        }
+        if (threadIdx.x == 0) scales[r] = amax > 0.0f ? (amax * (1.0f / 448.0f)) : 0.0f;
+    }
 }
 template <int KT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
@@ -110,6 +230,23 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
 #pragma unroll
     for (int k = 0; k < KT; ++k)
         s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * KT + k] * N + d] << 16), s);
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
+template <int KT>
+__global__ void moe_combine16_scaled_kernel(const uint16_t* __restrict__ Dm, const float* __restrict__ dm_scale,
+                                            const int32_t* __restrict__ slot, const float* __restrict__ w,
+                                            const uint16_t* __restrict__ shared, const float* __restrict__ sg,
+                                            uint16_t* __restrict__ bo, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < KT; ++k) {
+        const int32_t sl = slot[t * KT + k];
+        const float wk = w[t * KT + k] * dm_scale[sl];
+        s = fmaf(wk, __uint_as_float((uint32_t) Dm[(int64_t) sl * N + d] << 16), s);
+    }
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 

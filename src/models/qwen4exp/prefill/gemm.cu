@@ -785,6 +785,158 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     product(CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, "cublasGemmEx f16");
 }
 
+namespace {
+struct Fp8AlgoEntry {
+    bool ok = false;
+    cublasLtMatmulAlgo_t algo{};
+    size_t ws = 0;
+};
+struct Fp8LtCache {
+    std::mutex mu;
+    cublasLtHandle_t own_lt = nullptr;
+    int own_dev = -1;
+    std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t>, Fp8AlgoEntry> algos;
+};
+Fp8LtCache g_fp8_lt;
+
+int64_t fp8_t_bucket(int64_t T) {
+    if (T <= 32) return 32;
+    if (T <= 64) return 64;
+    if (T <= 128) return 128;
+    if (T <= 256) return 256;
+    if (T <= 512) return 512;
+    if (T <= 1024) return 1024;
+    return 2048;
+}
+}  // namespace
+
+bool Gemm::fp8_bf16(const uint8_t* X_fp8, const uint8_t* W_fp8, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K,
+                    float alpha, int64_t ldy) {
+    if (T <= 0 || N <= 0 || K <= 0) return true;
+    if (ldy <= 0) ldy = N;
+    if ((((uintptr_t) X_fp8 | (uintptr_t) W_fp8 | (uintptr_t) Y_bf16) & 15u) != 0) return false;
+    if ((K & 15) != 0 || (N & 15) != 0 || (ldy & 7) != 0) return false;
+    cublasLtHandle_t lt = (cublasLtHandle_t) lt_;
+    int dev = device_;
+    if (dev < 0) cudaGetDevice(&dev);
+    if (lt == nullptr) {
+        std::lock_guard<std::mutex> lk(g_fp8_lt.mu);
+        if (g_fp8_lt.own_lt == nullptr || g_fp8_lt.own_dev != dev) {
+            if (g_fp8_lt.own_lt != nullptr) cublasLtDestroy(g_fp8_lt.own_lt);
+            if (cublasLtCreate(&g_fp8_lt.own_lt) != CUBLAS_STATUS_SUCCESS) { g_fp8_lt.own_lt = nullptr; return false; }
+            g_fp8_lt.own_dev = dev;
+        }
+        lt = g_fp8_lt.own_lt;
+    }
+    const int8_t fast_accum = 1;
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+    const bool desc_ok =
+        cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) N, K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) T, K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, (uint64_t) N, (uint64_t) T, ldy) == CUBLAS_STATUS_SUCCESS;
+    if (!desc_ok) {
+        if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
+        if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+        if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+        if (op) cublasLtMatmulDescDestroy(op);
+        return false;
+    }
+
+    const cudaStream_t st = (cudaStream_t) stream_;
+    const float beta = 0.0f;
+    const auto key = std::make_tuple(dev, N, K, ldy, fp8_t_bucket(T));
+    Fp8AlgoEntry chosen{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_fp8_lt.mu);
+        auto it = g_fp8_lt.algos.find(key);
+        if (it != g_fp8_lt.algos.end()) { chosen = it->second; found = true; }
+    }
+    if (!found) {
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes_, sizeof(ws_bytes_));
+        cublasLtMatmulHeuristicResult_t res[8];
+        int got = 0;
+        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, op, a_desc, b_desc, c_desc, c_desc, pref, 8, res, &got);
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (hs == CUBLAS_STATUS_SUCCESS && got > 0) {
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            const bool autotune = got > 1 && T >= 64 &&
+                                  cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+            float best_ms = 1e30f;
+            for (int i = 0; i < got; ++i) {
+                if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws_bytes_) continue;
+                if (!autotune) {
+                    chosen.ok = true; chosen.algo = res[i].algo; chosen.ws = res[i].workspaceSize;
+                    break;
+                }
+                if (cublasLtMatmul(lt, op, &alpha, W_fp8, a_desc, X_fp8, b_desc, &beta, Y_bf16, c_desc, Y_bf16,
+                                   c_desc, &res[i].algo, workspace_, ws_bytes_, st) != CUBLAS_STATUS_SUCCESS)
+                    continue;
+                cudaEventRecord(e0, st);
+                cublasLtMatmul(lt, op, &alpha, W_fp8, a_desc, X_fp8, b_desc, &beta, Y_bf16, c_desc, Y_bf16,
+                               c_desc, &res[i].algo, workspace_, ws_bytes_, st);
+                cublasLtMatmul(lt, op, &alpha, W_fp8, a_desc, X_fp8, b_desc, &beta, Y_bf16, c_desc, Y_bf16,
+                               c_desc, &res[i].algo, workspace_, ws_bytes_, st);
+                cudaEventRecord(e1, st);
+                if (cudaEventSynchronize(e1) != cudaSuccess) continue;
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
+                    best_ms = ms;
+                    chosen.ok = true; chosen.algo = res[i].algo; chosen.ws = res[i].workspaceSize;
+                }
+            }
+            if (e0) cudaEventDestroy(e0);
+            if (e1) cudaEventDestroy(e1);
+        }
+        // Only cache the autotuned choice when T >= 64 (or if single algo / failure)
+        if (T >= 64 || !chosen.ok) {
+            std::lock_guard<std::mutex> lk(g_fp8_lt.mu);
+            g_fp8_lt.algos[key] = chosen;
+        }
+    }
+
+    bool ran = false;
+    if (chosen.ok && chosen.ws <= ws_bytes_) {
+        cublasLtMatmulHeuristicResult_t chk{};
+        if (cublasLtMatmulAlgoCheck(lt, op, a_desc, b_desc, c_desc, c_desc, &chosen.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+            chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes_) {
+            ran = cublasLtMatmul(lt, op, &alpha, W_fp8, a_desc, X_fp8, b_desc, &beta, Y_bf16, c_desc, Y_bf16,
+                                 c_desc, &chosen.algo, workspace_, ws_bytes_, st) == CUBLAS_STATUS_SUCCESS;
+        }
+    }
+    if (!ran) {
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes_, sizeof(ws_bytes_));
+        cublasLtMatmulHeuristicResult_t res[4];
+        int got = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt, op, a_desc, b_desc, c_desc, c_desc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS) {
+            for (int i = 0; i < got; ++i) {
+                if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws_bytes_) continue;
+                if (cublasLtMatmul(lt, op, &alpha, W_fp8, a_desc, X_fp8, b_desc, &beta, Y_bf16, c_desc, Y_bf16,
+                                   c_desc, &res[i].algo, workspace_, ws_bytes_, st) == CUBLAS_STATUS_SUCCESS) {
+                    ran = true;
+                    break;
+                }
+            }
+        }
+        cublasLtMatmulPreferenceDestroy(pref);
+    }
+    cublasLtMatrixLayoutDestroy(c_desc);
+    cublasLtMatrixLayoutDestroy(b_desc);
+    cublasLtMatrixLayoutDestroy(a_desc);
+    cublasLtMatmulDescDestroy(op);
+    return ran;
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
     if (ldy <= 0) ldy = N;

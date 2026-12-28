@@ -68,6 +68,11 @@ public:
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
+    /// Y_bf16[T, N] = alpha * (X_fp8[T, K] . W_fp8[N, K]^T) via cublasLt E4M3 Tensor Cores (FAST_ACCUM=1).
+    /// Returns false if cuBLASLt or alignment does not support the call.
+    bool fp8_bf16(const uint8_t* X_fp8, const uint8_t* W_fp8, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K,
+                  float alpha, int64_t ldy = 0);
+
     /// W given as native GGUF blocks of `ggml_type`, X in FP16: Q8_0 through `q8_multi`, any other type dequantized
     /// to FP16 in the scratch against X.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,

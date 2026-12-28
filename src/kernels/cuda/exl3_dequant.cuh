@@ -8,6 +8,7 @@
 #include "exl3_rows.cuh"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -120,15 +121,17 @@ constexpr size_t kDqSmem = kDqSmemF * sizeof(float);
 constexpr int kDqRowGrp = 17;          // floats a column's group of 16 rows occupies
 constexpr int kDqHalfRow = 72;         // halfs a staged row occupies (64 + 8 pad: 16-byte aligned rows)
 constexpr int kDqHalfK = 16 * kDqHalfRow;
+constexpr int kDqByteRow = 72;         // bytes a staged FP8 row occupies (64 + 8 pad: 8-byte aligned rows)
 static_assert(8 * kDqHalfK * sizeof(__half) <= kDqSmem, "the fp16 staging layout must fit in the shared memory tile");
+static_assert(8 * 16 * kDqByteRow <= kDqSmem, "the fp8 staging layout must fit in the shared memory tile");
 
 // 1. Each warp owns all 8 kt of one (n8, output half): it decodes the tile's 64 trellis blocks with the inputs' stage
 //    1 folded into the codeword pair, runs the whole 128-point input transform in registers and warp shuffles (no
 //    shared memory, no barrier), then writes 64-input halves to shared memory.
 // 2. Each thread reads 16 rows of one input column, runs the outputs' stages 1..4 in registers and 5..7 in three
-//    shuffles, scales, and stores fp16 into the shared staging layout.
-// 3. Consecutive lanes read 8 halfs each (one uint4) of four rows and write them with 16-byte stores.
-template<class Codes>
+//    shuffles, scales, and stores fp16 (or scaled E4M3 fp8 when FP8_OUT) into the shared staging layout.
+// 3. Consecutive lanes read 8 values each (uint4 for fp16, uint2 for fp8) and write them with coalesced stores.
+template<class Codes, bool FP8_OUT = false>
 __device__ void exl3_dequant_stage(const Codes& codes, const DqMat& M, int kb, int nb, float* __restrict__ sm) {
     const uint32_t* __restrict__ w = M.w;
     const __half* __restrict__ suh = M.suh;
@@ -232,45 +235,75 @@ __device__ void exl3_dequant_stage(const Codes& codes, const DqMat& M, int kb, i
         for (int r = 0; r < 16; ++r)
             x[r] = x[r] * 0.0078125f * sc * __half2float(svh[rbase + r]);
         __syncthreads();
-        // fp16 into [row group][row + 2 k][column + 8]: rows 16-byte aligned for the uint4 reads below
+        if constexpr (FP8_OUT) {
+            uint8_t* __restrict__ s8 = (uint8_t*) sm;
 #pragma unroll
-        for (int r = 0; r < 16; ++r) {
-            const int rp = (r + 2 * kr) & 15;
-            sh[kr * kDqHalfK + rp * kDqHalfRow + cr] = __float2half(x[r]);
-        }
-        __syncthreads();
+            for (int r = 0; r < 16; ++r) {
+                const int rp = (r + 2 * kr) & 15;
+                s8[(kr * 16 + rp) * kDqByteRow + cr] =
+                    __nv_cvt_float_to_fp8(x[r] * kExl3Fp8Scale, __NV_SATFINITE, __NV_E4M3);
+            }
+            __syncthreads();
+            uint8_t* __restrict__ dst8 = (uint8_t*) dst;
+            const bool vec8 = (((uintptr_t) dst8 & 7u) == 0) && ((n_in & 127) == 0);
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int R = 4 * (warp + 16 * it) + (lane >> 3);
-            const int k = R >> 4, r = R & 15, q = lane & 7;
-            const int rp = (r + 2 * k) & 15;
-            const size_t roff = (size_t) (((nb * kHad + R) * row_mul + row_add)) * n_in;
-            const int col = kb * kHad + 64 * h + 8 * q;
-            const uint4 val = *(const uint4*) (sh + k * kDqHalfK + rp * kDqHalfRow + 8 * q);
-            if (vec) {
-                *(uint4*) (dst + roff + col) = val;
-            } else {
-                const __half* hv = (const __half*) &val;
+            for (int it = 0; it < 2; ++it) {
+                const int R = 4 * (warp + 16 * it) + (lane >> 3);
+                const int k = R >> 4, r = R & 15, q = lane & 7;
+                const int rp = (r + 2 * k) & 15;
+                const size_t roff = (size_t) (((nb * kHad + R) * row_mul + row_add)) * n_in;
+                const int col = kb * kHad + 64 * h + 8 * q;
+                const uint2 val = *(const uint2*) (s8 + (k * 16 + rp) * kDqByteRow + 8 * q);
+                if (vec8) {
+                    *(uint2*) (dst8 + roff + col) = val;
+                } else {
+                    const uint8_t* bv = (const uint8_t*) &val;
 #pragma unroll
-                for (int j = 0; j < 8; ++j) dst[roff + col + j] = __half_as_ushort(hv[j]);
+                    for (int j = 0; j < 8; ++j) dst8[roff + col + j] = bv[j];
+                }
+            }
+        } else {
+            // fp16 into [row group][row + 2 k][column + 8]: rows 16-byte aligned for the uint4 reads below
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const int rp = (r + 2 * kr) & 15;
+                sh[kr * kDqHalfK + rp * kDqHalfRow + cr] = __float2half(x[r]);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int R = 4 * (warp + 16 * it) + (lane >> 3);
+                const int k = R >> 4, r = R & 15, q = lane & 7;
+                const int rp = (r + 2 * k) & 15;
+                const size_t roff = (size_t) (((nb * kHad + R) * row_mul + row_add)) * n_in;
+                const int col = kb * kHad + 64 * h + 8 * q;
+                const uint4 val = *(const uint4*) (sh + k * kDqHalfK + rp * kDqHalfRow + 8 * q);
+                if (vec) {
+                    *(uint4*) (dst + roff + col) = val;
+                } else {
+                    const __half* hv = (const __half*) &val;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) dst[roff + col + j] = __half_as_ushort(hv[j]);
+                }
             }
         }
         if (h == 0) __syncthreads();
     }
 }
 
-template<class Codes>
+template<class Codes, bool FP8_OUT = false>
 __device__ __forceinline__ void exl3_dequant_tile(const Codes& codes, const DqArgs& a) {
     __shared__ __align__(16) float sm[kDqSmemF];
     int i = 0;   // the matrix this tile belongs to (the launch's tiles are one flat list)
     while (i + 1 < a.nm && blockIdx.x >= a.m[i].base + a.m[i].blocks) ++i;
     const DqMat& M = a.m[i];
     const int idx = (int) blockIdx.x - M.base;
-    exl3_dequant_stage(codes, M, idx % M.nkb, idx / M.nkb, sm);
+    exl3_dequant_stage<Codes, FP8_OUT>(codes, M, idx % M.nkb, idx / M.nkb, sm);
 }
-template<int K2>
-__global__ void exl3_dequant_kernel(DqArgs a) { exl3_dequant_tile(DqMul1<K2>{}, a); }
-__global__ void exl3_dequant_pair_kernel(DqArgs a, DqPair p) { exl3_dequant_tile(p, a); }
+template<int K2, bool FP8_OUT = false>
+__global__ void exl3_dequant_kernel(DqArgs a) { exl3_dequant_tile<DqMul1<K2>, FP8_OUT>(DqMul1<K2>{}, a); }
+template<bool FP8_OUT = false>
+__global__ void exl3_dequant_pair_kernel(DqArgs a, DqPair p) { exl3_dequant_tile<DqPair, FP8_OUT>(p, a); }
 
 }  // namespace
 }  // namespace basalt::kernels

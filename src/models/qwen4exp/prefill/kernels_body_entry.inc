@@ -200,6 +200,12 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     swiglu_il_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
 }
+void swiglu_interleaved_bf16_to_fp8(const uint16_t* gu_bf16, const float* xs_scale, uint8_t* h_fp8, float* h_scale,
+                                    int64_t n, void* stream) {
+    if (n <= 0) return;
+    swiglu_il_bf16_fp8_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>(gu_bf16, xs_scale, h_fp8, h_scale);
+    check("swiglu_interleaved_bf16_to_fp8");
+}
 void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width) {
     if (n <= 0) return;
     const int64_t w = width > 0 ? width : (int64_t) FF;
@@ -296,6 +302,21 @@ void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, cons
         default: basalt::log::error("basalt", "moe_combine16: %lld picks", (long long) k); std::exit(1);
     }
     check("moe_combine16");
+}
+void moe_combine16_scaled(const uint16_t* Dm, const float* dm_scale, const int32_t* slot, const float* w,
+                          const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {
+    switch (k) {
+        case 10: moe_combine16_scaled_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, dm_scale, slot, w, shared, sg, bo, T); break;
+        case 8: moe_combine16_scaled_kernel<8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, dm_scale, slot, w, shared, sg, bo, T); break;
+        default: basalt::log::error("basalt", "moe_combine16_scaled: %lld picks", (long long) k); std::exit(1);
+    }
+    check("moe_combine16_scaled");
+}
+void gather_rows_fp8(const uint16_t* x16, const int32_t* src, uint8_t* dst_fp8, float* scales, int64_t n,
+                     int64_t width, void* stream) {
+    if (n <= 0) return;
+    gather_rows_fp8_kernel<<<(unsigned) n, 256, 0, (cudaStream_t) stream>>>(x16, src, dst_fp8, scales, width);
+    check("gather_rows_fp8");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0) return;

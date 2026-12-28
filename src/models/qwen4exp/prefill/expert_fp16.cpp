@@ -60,8 +60,19 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                     cudaStreamWaitEvent(m.dq_s, m.dq_free[qi], 0);   // an unrecorded event is no wait
                 }
                 if (slot >= 0 && !experts.chunk.wait_copy(slot, m.dq_s)) return false;
-                basalt::kernels::exl3_dequant_gu_f16_multi(L, bd, gu, run, m.dq_s);
-                basalt::kernels::exl3_dequant_down_f16_multi(L, bd, dn, run, m.dq_s);
+                if (stq_fp8_l) {
+                    uint8_t* gu8[DQB];
+                    uint8_t* dn8[DQB];
+                    for (int i = 0; i < run; ++i) {
+                        gu8[i] = reinterpret_cast<uint8_t*>(gu[i]);
+                        dn8[i] = reinterpret_cast<uint8_t*>(dn[i]);
+                    }
+                    basalt::kernels::exl3_dequant_gu_fp8_multi(L, bd, gu8, run, m.dq_s);
+                    basalt::kernels::exl3_dequant_down_fp8_multi(L, bd, dn8, run, m.dq_s);
+                } else {
+                    basalt::kernels::exl3_dequant_gu_f16_multi(L, bd, gu, run, m.dq_s);
+                    basalt::kernels::exl3_dequant_down_f16_multi(L, bd, dn, run, m.dq_s);
+                }
                 for (int i = 0; i < run; ++i) {
                     const int qi = (int) ((j + (size_t) i) % DQ);
                     cudaEventRecord(m.dq_done[qi], m.dq_s);
@@ -89,13 +100,37 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         if (!experts.chunk.record_used(slot, m.cs)) return false;
         m.used_of[slot] = slot;
     }
-    if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
+    if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's weights are made
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
-    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
-    swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
-    m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
-    experts.chunk.adapt_experts(l, &order[j], 1, ne, nullptr, m.Hh + o0 * FF, basalt::adapter::Num::F16, 0, m.Dm + o0 * N,
-                                basalt::adapter::Num::F32);
+    if (stq_fp8_l) {
+        const int64_t tk = T * K;
+        const size_t xs_scale_off = (((size_t) tk * (size_t) N + 255) & ~(size_t) 255);
+        const size_t hh_scale_off = (((size_t) tk * (size_t) FF + 255) & ~(size_t) 255);
+        const uint8_t* xs_fp8 = reinterpret_cast<const uint8_t*>(m.Xs) + o0 * N;
+        const float* xs_scale = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(m.Xs) + xs_scale_off) + o0;
+        uint8_t* hh_fp8 = reinterpret_cast<uint8_t*>(m.Hh);
+        float* hh_scale = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.Hh) + hh_scale_off) + o0;
+        uint16_t* gu_bf16 = reinterpret_cast<uint16_t*>(m.GU);
+        uint16_t* dm_bf16 = reinterpret_cast<uint16_t*>(m.Dm) + o0 * N;
+        const uint8_t* w_gu = reinterpret_cast<const uint8_t*>(m.dq_gu[q]);
+        const uint8_t* w_d = reinterpret_cast<const uint8_t*>(m.dq_d[q]);
+        const float alpha = basalt::kernels::kExl3Fp8InvScale;
+        if (!m.gemm.fp8_bf16(xs_fp8, w_gu, gu_bf16, ne, 2 * FF, N, alpha)) {
+            err = "prefill: cublasLt FP8 gate/up GEMM failed";
+            return false;
+        }
+        swiglu_interleaved_bf16_to_fp8(gu_bf16, xs_scale, hh_fp8, hh_scale, ne, m.cs);
+        if (!m.gemm.fp8_bf16(hh_fp8, w_d, dm_bf16, ne, N, FF, alpha)) {
+            err = "prefill: cublasLt FP8 down GEMM failed";
+            return false;
+        }
+    } else {
+        m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
+        swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
+        m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
+        experts.chunk.adapt_experts(l, &order[j], 1, ne, nullptr, m.Hh + o0 * FF, basalt::adapter::Num::F16, 0,
+                                    m.Dm + o0 * N, basalt::adapter::Num::F32);
+    }
     if (m.dq_live) cudaEventRecord(m.dq_free[q], m.cs);   // both of this slot's weights are read
     return true;
 }

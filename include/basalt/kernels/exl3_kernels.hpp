@@ -128,6 +128,14 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
                                void* stream);
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
+/// Direct E4M3 FP8 dequantization for Ada (sm_89) Tensor Cores: weights are multiplied by `kExl3Fp8Scale` so the
+/// caller compensates with `alpha = kExl3Fp8InvScale` in cublasLtMatmul.
+inline constexpr float kExl3Fp8Scale = 64.0f;
+inline constexpr float kExl3Fp8InvScale = 1.0f / 64.0f;
+void exl3_dequant_gu_fp8_multi(const NativeExpertLayout& L, const void* const* blobs, uint8_t* const* dst, int n,
+                               void* stream);
+void exl3_dequant_down_fp8_multi(const NativeExpertLayout& L, const void* const* blobs, uint8_t* const* dst, int n,
+                                 void* stream);
 /// Dequantize one arbitrary EXL3 mul1 matrix per blob to row-major FP16 [n_out, n_in].  `mat_off`, `suh_off`, and
 /// `svh_off` are byte offsets relative to each blob and allow the gateless four-vector layout to be used directly.
 void exl3_dequant_mat_f16_multi(int type, int64_t n_in, int64_t n_out, size_t mat_off, size_t suh_off, size_t svh_off,
