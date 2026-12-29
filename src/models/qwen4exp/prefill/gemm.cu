@@ -791,11 +791,21 @@ struct Fp8AlgoEntry {
     cublasLtMatmulAlgo_t algo{};
     size_t ws = 0;
 };
+struct Fp8PlanEntry {
+    bool ok = false;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    size_t ws = 0;
+};
 struct Fp8LtCache {
     std::mutex mu;
     cublasLtHandle_t own_lt = nullptr;
     int own_dev = -1;
     std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t>, Fp8AlgoEntry> algos;
+    std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t>, Fp8PlanEntry> plans;
 };
 Fp8LtCache g_fp8_lt;
 
@@ -828,6 +838,25 @@ bool Gemm::fp8_bf16(const uint8_t* X_fp8, const uint8_t* W_fp8, uint16_t* Y_bf16
         }
         lt = g_fp8_lt.own_lt;
     }
+
+    const cudaStream_t st = (cudaStream_t) stream_;
+    const float beta = 0.0f;
+    const auto plan_key = std::make_tuple(dev, N, K, ldy, T);
+    {
+        Fp8PlanEntry cached{};
+        bool hit = false;
+        {
+            std::lock_guard<std::mutex> lk(g_fp8_lt.mu);
+            auto it = g_fp8_lt.plans.find(plan_key);
+            if (it != g_fp8_lt.plans.end()) { cached = it->second; hit = true; }
+        }
+        if (hit && cached.ok && cached.ws <= ws_bytes_) {
+            return cublasLtMatmul(lt, cached.op, &alpha, W_fp8, cached.a_desc, X_fp8, cached.b_desc, &beta,
+                                  Y_bf16, cached.c_desc, Y_bf16, cached.c_desc, &cached.algo,
+                                  workspace_, ws_bytes_, st) == CUBLAS_STATUS_SUCCESS;
+        }
+    }
+
     const int8_t fast_accum = 1;
     const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     cublasLtMatmulDesc_t op = nullptr;
@@ -848,8 +877,6 @@ bool Gemm::fp8_bf16(const uint8_t* X_fp8, const uint8_t* W_fp8, uint16_t* Y_bf16
         return false;
     }
 
-    const cudaStream_t st = (cudaStream_t) stream_;
-    const float beta = 0.0f;
     const auto key = std::make_tuple(dev, N, K, ldy, fp8_t_bucket(T));
     Fp8AlgoEntry chosen{};
     bool found = false;
@@ -903,6 +930,7 @@ bool Gemm::fp8_bf16(const uint8_t* X_fp8, const uint8_t* W_fp8, uint16_t* Y_bf16
         }
     }
 
+    Fp8PlanEntry plan{};
     bool ran = false;
     if (chosen.ok && chosen.ws <= ws_bytes_) {
         cublasLtMatmulHeuristicResult_t chk{};
@@ -910,6 +938,7 @@ bool Gemm::fp8_bf16(const uint8_t* X_fp8, const uint8_t* W_fp8, uint16_t* Y_bf16
             chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes_) {
             ran = cublasLtMatmul(lt, op, &alpha, W_fp8, a_desc, X_fp8, b_desc, &beta, Y_bf16, c_desc, Y_bf16,
                                  c_desc, &chosen.algo, workspace_, ws_bytes_, st) == CUBLAS_STATUS_SUCCESS;
+            if (ran) { plan.ok = true; plan.algo = chosen.algo; plan.ws = chk.workspaceSize; }
         }
     }
     if (!ran) {
@@ -924,16 +953,28 @@ bool Gemm::fp8_bf16(const uint8_t* X_fp8, const uint8_t* W_fp8, uint16_t* Y_bf16
                 if (cublasLtMatmul(lt, op, &alpha, W_fp8, a_desc, X_fp8, b_desc, &beta, Y_bf16, c_desc, Y_bf16,
                                    c_desc, &res[i].algo, workspace_, ws_bytes_, st) == CUBLAS_STATUS_SUCCESS) {
                     ran = true;
+                    plan.ok = true; plan.algo = res[i].algo; plan.ws = res[i].workspaceSize;
                     break;
                 }
             }
         }
         cublasLtMatmulPreferenceDestroy(pref);
     }
-    cublasLtMatrixLayoutDestroy(c_desc);
-    cublasLtMatrixLayoutDestroy(b_desc);
-    cublasLtMatrixLayoutDestroy(a_desc);
-    cublasLtMatmulDescDestroy(op);
+    bool cached_plan = false;
+    if (plan.ok) {
+        plan.op = op; plan.a_desc = a_desc; plan.b_desc = b_desc; plan.c_desc = c_desc;
+        std::lock_guard<std::mutex> lk(g_fp8_lt.mu);
+        if (g_fp8_lt.plans.size() < 4096 && g_fp8_lt.plans.find(plan_key) == g_fp8_lt.plans.end()) {
+            g_fp8_lt.plans[plan_key] = plan;
+            cached_plan = true;
+        }
+    }
+    if (!cached_plan) {
+        cublasLtMatrixLayoutDestroy(c_desc);
+        cublasLtMatrixLayoutDestroy(b_desc);
+        cublasLtMatrixLayoutDestroy(a_desc);
+        cublasLtMatmulDescDestroy(op);
+    }
     return ran;
 }
 

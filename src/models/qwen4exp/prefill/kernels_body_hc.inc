@@ -443,17 +443,20 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
         const float gsh = sigm(cb.sg[t]);
         for (int d2 = threadIdx.x; d2 < N / 2; d2 += 256 * HC) {
             uint32_t raw[KMAX];
+            float wks[KMAX];
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
-                if (k < picks)
-                    raw[k] = __ldcs(reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * picks + k] * N) + d2);
+                if (k < picks) {
+                    const int32_t sl = cb.slot[t * picks + k];
+                    raw[k] = __ldcs(reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) sl * N) + d2);
+                    wks[k] = cb.dm_scale ? (cb.w[t * picks + k] * cb.dm_scale[sl]) : cb.w[t * picks + k];
+                }
             float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
                 if (k < picks) {
-                    const float wk = cb.w[t * picks + k];
-                    s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
-                    s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
+                    s0 = fmaf(wks[k], __uint_as_float(raw[k] << 16), s0);
+                    s1 = fmaf(wks[k], __uint_as_float(raw[k] & 0xffff0000u), s1);
                 }
             const uint32_t shw = __ldcs(reinterpret_cast<const uint32_t*>(cb.shared + t * N) + d2);
             // rounded to BF16 as moe_combine16_kernel stores it

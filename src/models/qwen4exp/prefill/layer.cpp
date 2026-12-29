@@ -162,7 +162,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 HcCombine cb_sl;
                 const HcCombine* cb_p = nullptr;
                 if (r_write && r_cb.Dm != nullptr) {
-                    cb_sl = {r_cb.Dm, r_cb.slot + r * r_cb.k, r_cb.w + r * r_cb.k, r_cb.shared + r * N, r_cb.sg + r, r_cb.k};
+                    cb_sl = {r_cb.Dm, r_cb.slot + r * r_cb.k, r_cb.w + r * r_cb.k, r_cb.shared + r * N, r_cb.sg + r,
+                             r_cb.k, r_cb.dm_scale};
                     cb_p = &cb_sl;
                 }
                 const uint16_t* bo_p = r_write && !cb_p && r_bo != nullptr ? r_bo + r * N : nullptr;
@@ -411,8 +412,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 normed = true;
             }
         } else {
-            if (m.comb.Dm != nullptr)
-                moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
+            if (m.comb.Dm != nullptr) {
+                if (m.comb.dm_scale != nullptr)
+                    moe_combine16_scaled(m.comb.Dm, m.comb.dm_scale, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo,
+                                         T, m.comb.k, m.cs);
+                else
+                    moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
+            }
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};

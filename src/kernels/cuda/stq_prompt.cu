@@ -752,7 +752,7 @@ constexpr int kCublasMinM = 64;
 constexpr size_t kCublasWBytesFull = 128u << 20;     // 19968x6656 (126.8 MiB) or 6656x19968 (126.8 MiB) in FP8
 constexpr size_t kCublasUBytesFull = 160u << 20;     // 2 x 19968 x 2048 x sizeof(bf16) = 156 MiB
 constexpr size_t kCublasWBytesCompact = 40u << 20;   // 2048x6656 (26 MiB) or 1024x19968 (39 MiB)
-constexpr size_t kCublasUBytesCompact = 16u << 20;   // 2 x 2048 x 2048 x sizeof(__half)
+constexpr size_t kCublasUBytesCompact = 32u << 20;   // 2 x 2048 x 4096 x sizeof(bf16): keeps strip=2048 at kChunk=4096
 constexpr size_t kCublasFullMinFreeBytes = 600ull << 20;
 constexpr size_t kCublasWsBytes = 32u << 20;
 constexpr int kCublasInvCap = 2 * 4096;
@@ -837,6 +837,10 @@ struct Fp8AlgoEntry {
     bool fast_accum;
     bool valid;
     cublasLtMatmulAlgo_t algo;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
 };
 
 struct CublasStqState {
@@ -854,6 +858,14 @@ struct CublasStqState {
     bool fp8_failed = false;
 
     void release() {
+        for (int i = 0; i < fp8_cache_n; ++i) {
+            if (fp8_cache[i].c_desc) cublasLtMatrixLayoutDestroy(fp8_cache[i].c_desc);
+            if (fp8_cache[i].b_desc) cublasLtMatrixLayoutDestroy(fp8_cache[i].b_desc);
+            if (fp8_cache[i].a_desc) cublasLtMatrixLayoutDestroy(fp8_cache[i].a_desc);
+            if (fp8_cache[i].op) cublasLtMatmulDescDestroy(fp8_cache[i].op);
+            fp8_cache[i] = {};
+        }
+        fp8_cache_n = 0;
         if (w_fp16) cudaFree(w_fp16);
         if (u_fp16) cudaFree(u_fp16);
         if (inv_row) cudaFree(inv_row);
@@ -1583,6 +1595,19 @@ bool cublaslt_fp8_gemm_strip(CublasStqState& cs, const uint8_t* w_fp8, const uin
                              uint16_t* u_bf16, int strip_rows, int M_pad, int K, cudaStream_t st) {
     if (!cs.lt_handle || cs.fp8_failed) return false;
     const bool fast_accum = stq_prompt_fp8_fast_accum();
+    const float alpha = kFp8InvWeightScale, beta = 0.0f;
+    // Fast path: reuse cached descriptors + autotuned algo with zero Create/Destroy overhead.
+    for (int i = 0; i < cs.fp8_cache_n; ++i) {
+        const Fp8AlgoEntry& e = cs.fp8_cache[i];
+        if (e.n == strip_rows && e.m == M_pad && e.k == K && e.ldb == (int) ldb && e.fast_accum == fast_accum) {
+            if (!e.valid) return false;
+            const cublasStatus_t ms = cublasLtMatmul(
+                cs.lt_handle, e.op, &alpha, w_fp8, e.a_desc, x_fp8, e.b_desc, &beta, u_bf16, e.c_desc, u_bf16, e.c_desc,
+                &e.algo, cs.ws, kCublasWsBytes, st);
+            if (ms != CUBLAS_STATUS_SUCCESS) { cs.fp8_failed = true; return false; }
+            return true;
+        }
+    }
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
@@ -1600,93 +1625,84 @@ bool cublaslt_fp8_gemm_strip(CublasStqState& cs, const uint8_t* w_fp8, const uin
             cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, (uint64_t) strip_rows, (uint64_t) M_pad, strip_rows) != CUBLAS_STATUS_SUCCESS)
             break;
 
-        const cublasLtMatmulAlgo_t* algo_ptr = nullptr;
-        for (int i = 0; i < cs.fp8_cache_n; ++i) {
-            const Fp8AlgoEntry& e = cs.fp8_cache[i];
-            if (e.n == strip_rows && e.m == M_pad && e.k == K && e.ldb == (int) ldb && e.fast_accum == fast_accum) {
-                if (!e.valid) goto done;
-                algo_ptr = &e.algo;
-                break;
-            }
-        }
-        if (!algo_ptr) {
-            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
-            const size_t ws_lim = kCublasWsBytes;
-            if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim)) != CUBLAS_STATUS_SUCCESS)
-                break;
-            cublasLtMatmulHeuristicResult_t heurs[kFp8MaxHeur]{};
-            int returned = 0;
-            const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
-                cs.lt_handle, op, a_desc, b_desc, c_desc, c_desc, pref, kFp8MaxHeur, heurs, &returned);
-            Fp8AlgoEntry entry{};
-            entry.n = strip_rows;
-            entry.m = M_pad;
-            entry.k = K;
-            entry.ldb = (int) ldb;
-            entry.fast_accum = fast_accum;
-            if (hs == CUBLAS_STATUS_SUCCESS && returned > 0) {
-                int best_idx = 0;
-                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-                const bool can_time = returned > 1 && M_pad >= 512 && stq_prompt_fp8_autotune() &&
-                                      cudaStreamIsCapturing(st, &cap) == cudaSuccess &&
-                                      cap == cudaStreamCaptureStatusNone;
-                if (can_time) {
-                    const float t_alpha = kFp8InvWeightScale, t_beta = 0.0f;
-                    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-                    if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
-                        float best_ms = 1e30f;
-                        int tuned_idx = -1;
-                        for (int i = 0; i < returned; ++i) {
-                            if (cublasLtMatmul(cs.lt_handle, op, &t_alpha, w_fp8, a_desc, x_fp8, b_desc,
-                                               &t_beta, u_bf16, c_desc, u_bf16, c_desc,
+        if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
+        const size_t ws_lim = kCublasWsBytes;
+        if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim)) != CUBLAS_STATUS_SUCCESS)
+            break;
+        cublasLtMatmulHeuristicResult_t heurs[kFp8MaxHeur]{};
+        int returned = 0;
+        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            cs.lt_handle, op, a_desc, b_desc, c_desc, c_desc, pref, kFp8MaxHeur, heurs, &returned);
+        Fp8AlgoEntry entry{};
+        entry.n = strip_rows;
+        entry.m = M_pad;
+        entry.k = K;
+        entry.ldb = (int) ldb;
+        entry.fast_accum = fast_accum;
+        if (hs == CUBLAS_STATUS_SUCCESS && returned > 0) {
+            int best_idx = 0;
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            const bool can_time = returned > 1 && M_pad >= 512 && stq_prompt_fp8_autotune() &&
+                                  cudaStreamIsCapturing(st, &cap) == cudaSuccess &&
+                                  cap == cudaStreamCaptureStatusNone;
+            if (can_time) {
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+                    float best_ms = 1e30f;
+                    int tuned_idx = -1;
+                    for (int i = 0; i < returned; ++i) {
+                        if (cublasLtMatmul(cs.lt_handle, op, &alpha, w_fp8, a_desc, x_fp8, b_desc,
+                                           &beta, u_bf16, c_desc, u_bf16, c_desc,
+                                           &heurs[i].algo, cs.ws, kCublasWsBytes, st) != CUBLAS_STATUS_SUCCESS) {
+                            continue;
+                        }
+                        if (cudaEventRecord(ev0, st) != cudaSuccess) break;
+                        bool ran_ok = true;
+                        for (int r = 0; r < 2; ++r) {
+                            if (cublasLtMatmul(cs.lt_handle, op, &alpha, w_fp8, a_desc, x_fp8, b_desc,
+                                               &beta, u_bf16, c_desc, u_bf16, c_desc,
                                                &heurs[i].algo, cs.ws, kCublasWsBytes, st) != CUBLAS_STATUS_SUCCESS) {
-                                continue;
-                            }
-                            if (cudaEventRecord(ev0, st) != cudaSuccess) break;
-                            bool ran_ok = true;
-                            for (int r = 0; r < 2; ++r) {
-                                if (cublasLtMatmul(cs.lt_handle, op, &t_alpha, w_fp8, a_desc, x_fp8, b_desc,
-                                                   &t_beta, u_bf16, c_desc, u_bf16, c_desc,
-                                                   &heurs[i].algo, cs.ws, kCublasWsBytes, st) != CUBLAS_STATUS_SUCCESS) {
-                                    ran_ok = false;
-                                    break;
-                                }
-                            }
-                            if (!ran_ok) continue;
-                            if (cudaEventRecord(ev1, st) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) {
-                                cudaGetLastError();
+                                ran_ok = false;
                                 break;
                             }
-                            float ms = 0.0f;
-                            if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.0f && ms < best_ms) {
-                                best_ms = ms;
-                                tuned_idx = i;
-                            }
                         }
-                        if (tuned_idx >= 0) best_idx = tuned_idx;
-                    } else {
-                        cudaGetLastError();
+                        if (!ran_ok) continue;
+                        if (cudaEventRecord(ev1, st) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) {
+                            cudaGetLastError();
+                            break;
+                        }
+                        float ms = 0.0f;
+                        if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.0f && ms < best_ms) {
+                            best_ms = ms;
+                            tuned_idx = i;
+                        }
                     }
-                    if (ev1) cudaEventDestroy(ev1);
-                    if (ev0) cudaEventDestroy(ev0);
+                    if (tuned_idx >= 0) best_idx = tuned_idx;
+                } else {
+                    cudaGetLastError();
                 }
-                entry.valid = true;
-                entry.algo = heurs[best_idx].algo;
-            } else {
-                entry.valid = false;
+                if (ev1) cudaEventDestroy(ev1);
+                if (ev0) cudaEventDestroy(ev0);
             }
-            if (cs.fp8_cache_n < 64) cs.fp8_cache[cs.fp8_cache_n++] = entry;
-            if (!entry.valid) break;
-            algo_ptr = &cs.fp8_cache[cs.fp8_cache_n - 1].algo;
+            entry.valid = true;
+            entry.algo = heurs[best_idx].algo;
+        } else {
+            entry.valid = false;
         }
-        const float alpha = kFp8InvWeightScale, beta = 0.0f;
-        const cublasStatus_t ms = cublasLtMatmul(
-            cs.lt_handle, op, &alpha, w_fp8, a_desc, x_fp8, b_desc, &beta, u_bf16, c_desc, u_bf16, c_desc,
-            algo_ptr, cs.ws, kCublasWsBytes, st);
+        const cublasStatus_t ms = entry.valid
+            ? cublasLtMatmul(cs.lt_handle, op, &alpha, w_fp8, a_desc, x_fp8, b_desc, &beta, u_bf16, c_desc, u_bf16,
+                             c_desc, &entry.algo, cs.ws, kCublasWsBytes, st)
+            : CUBLAS_STATUS_NOT_SUPPORTED;
         ok = (ms == CUBLAS_STATUS_SUCCESS);
-        if (!ok) cs.fp8_failed = true;
+        if (entry.valid && !ok) cs.fp8_failed = true;
+        if (cs.fp8_cache_n < 64) {
+            if (entry.valid && ok) {
+                entry.op = op; entry.a_desc = a_desc; entry.b_desc = b_desc; entry.c_desc = c_desc;
+                op = nullptr; a_desc = nullptr; b_desc = nullptr; c_desc = nullptr;
+            }
+            cs.fp8_cache[cs.fp8_cache_n++] = entry;
+        }
     } while (false);
-done:
     if (pref) cublasLtMatmulPreferenceDestroy(pref);
     if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
     if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);

@@ -11,6 +11,8 @@
 #include "../../../program/serve/session_engine.hpp"
 #include "session.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
@@ -241,16 +243,26 @@ void Engine::warm_prompt_path(Session& s) {
     };
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
     // Keep explicit and ordinary auto chunks warm at their own shapes. Only cap oversized auto warmups before READY.
-    constexpr int64_t kWarmChunk = 16384;
+    static const int64_t kWarmChunk = []() -> int64_t {
+        if (const char* v = std::getenv("BASALT_QWEN4_WARM_CHUNK"); v && v[0] != '\0') {
+            const long long x = std::atoll(v);
+            if (x >= 256 && x <= 32768) return (int64_t) x;
+        }
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+        return 2048;
+#else
+        return 16384;
+#endif
+    }();
     const int64_t chunk = o.prefill_auto ? std::min<int64_t>(o.prefill_chunk, kWarmChunk) : o.prefill_chunk;
     int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
     // Exercise the small prefill just beyond the default verifier cutoff before
     // READY. Neither large prompt loads all the kernels used by a short turn.
     int64_t small = basalt::model::flag_default::short_read + 2;
     const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
-                              o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
+                              o.short_read < small - 1 && small < n1 && (kWarmChunk <= 2048 || small < n2) && pass(small);
     const bool a = pass(n1);
-    const bool b = pass(n2);
+    const bool b = (kWarmChunk <= 2048) ? true : pass(n2);
     drive.d.usage = usage;
     cudaDeviceSynchronize();
     (void) cudaGetLastError();

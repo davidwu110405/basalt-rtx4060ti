@@ -41,8 +41,7 @@ bool Prefill::Run::Chunk::Experts::finish() {
     } else if (stq_fp8_l) {
         const size_t hh_scale_off = (((size_t) T * (size_t) K * (size_t) FF + 255) & ~(size_t) 255);
         const float* dm_scale = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(m.Hh) + hh_scale_off);
-        moe_combine16_scaled(reinterpret_cast<const uint16_t*>(m.Dm), dm_scale, m.slot_dev, m.w, m.shared, m.sg, m.bo,
-                             T, K, m.cs);
+        m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K, dm_scale};
     } else {
         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
     }
