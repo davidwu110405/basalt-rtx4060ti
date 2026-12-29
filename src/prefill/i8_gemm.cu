@@ -248,9 +248,10 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
 #else
     // Below compute capability 9.0: no producer warp, no ring. Every consumer warp stages the tile with cp.async at
-    // the tensor map's swizzled addresses (the bases ride the unused descriptors - the gemv path's trick), waits its
-    // own group, and the block barrier publishes the stage. The 32 threads a TMA launch adds past the consumer warps
-    // exit here; __syncthreads never waits for an exited thread.
+    // the tensor map's swizzled addresses (the bases ride the unused descriptors - the gemv path's trick), double-
+    // buffers across C::ST >= 2 stages via cp.async.wait_group 1, and the block barrier publishes each stage. The
+    // 32 threads a TMA launch adds past the consumer warps exit here; __syncthreads never waits for an exited thread.
+    static_assert(C::ST >= 2);
     if (threadIdx.x >= C::WT * C::WR * 32) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
     const int k_width = p.k_tiles * BK;
@@ -279,13 +280,20 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     int n = 0;
     for_pieces([&](const Piece& pc) {
         int acc[C::MT][C::MR][4] = {};
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
+        if (pc.kn > 0) stage_tile(pc, 0, n % C::ST);
+#endif
         for (int kt = 0; kt < pc.kn; ++kt, ++n) {
             const int st = n % C::ST;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             mb_wait(full + st, (n / C::ST) & 1u);
 #else
-            stage_tile(pc, kt, st);
-            cp_wait<0>();
+            if (kt + 1 < pc.kn) {
+                stage_tile(pc, kt + 1, (n + 1) % C::ST);
+                cp_wait<1>();
+            } else {
+                cp_wait<0>();
+            }
             __syncthreads();   // every warp's chunks of this tile have landed
 #endif
             const unsigned char* as = act + st * C::BT * BK;
