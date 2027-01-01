@@ -1912,7 +1912,7 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
     check_cuda("stq_prompt_in");
     const PromptGemmArgs args = make_prompt_args(m, nullptr, hi, inv, y, ld_y, M, 0, (int) m.rows);
     if (mode == StqPromptMode::Hybrid) launch_prompt_gemm_t<true>(args, st);
-    else launch_prompt_gemm_fp16(args, st);
+    else launch_prompt_gemm_t<false>(args, st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) M), dim3(kHad), 0, st, y,
                    m.svh, ld_y);
     check_cuda("stq_prompt_out_inplace");

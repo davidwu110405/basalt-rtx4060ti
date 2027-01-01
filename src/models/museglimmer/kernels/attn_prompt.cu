@@ -594,7 +594,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             if (tile < t1) issue_tile(tile + 1, st ^ 1);
             float sc[NK][4] = {};
             qk(keys_of(st), sc);
-            soft_pv(tile, sc, keys_of(st) + kKeys * HD);
+            soft_pv(tile, sc, keys_of(st) + kKeys * HD, nullptr);
             if (tile < t1) wait_tile();
         }
     } else {
@@ -630,8 +630,10 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             }
             asm volatile("cp.async.commit_group;\n" ::: "memory");
             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __threadfence_block();
             bar_active(acount);
             convert_ada(raw, reinterpret_cast<__half*>(sm + st * C::kStage), atid, active * 32);
+            __threadfence_block();
             bar_active(acount);
         };
         for (int i = 0; t0 + i <= t1; ++i) {
@@ -639,7 +641,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             stage_tile(tile, 0);
             float sc[NK][4] = {};
             qk(keys_of(0), sc);
-            soft_pv(tile, sc, keys_of(0) + kKeys * HD);
+            soft_pv(tile, sc, keys_of(0) + kKeys * HD, nullptr);
             if (tile < t1) bar_active(acount);
         }
     }
