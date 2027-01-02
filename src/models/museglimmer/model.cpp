@@ -403,7 +403,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     bool map_embd_host = false;
     bool defer_embd = false;
     std::optional<uint64_t> host_pinnable;
-    if (!cut_.split() && !pack_.has_stq && !pack_.mx8) {
+    if (!cut_.split()) {
         if (g.native) {
             map_embd_host = true;
         } else {
@@ -433,8 +433,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     };
     const auto load_embd = [&] {
         if (g.native) return mat_native_host_mapped("token_embd", Vr, E, reads, file, embd_, err);
-        if (map_embd_host) return mat_host_mapped("token_embd", Vr, E, reads, file, embd_, err);
-        return load_vocab("token_embd", reads, file, embd_, false);
+        return load_vocab("token_embd", reads, file, embd_, map_embd_host || placement.map_embd_host);
     };
     if (!defer_embd && !load_embd()) return fail(err);
     if (!load_vocab("output", head_reads, head_file, head_, false)) return fail(err);
@@ -759,8 +758,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
     const auto one_conv_with = [&](int alloc_slots) {
+        const uint64_t slack = (map_embd_host || placement.map_embd_host) ? kTightSharedSlack : kSharedSlack;
         return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), kv_host_vmm_,
-                            alloc_slots, false, false, shared_slack) +
+                            alloc_slots, false, false, slack) +
                spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
@@ -852,9 +852,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           globals - spilled, globals, spilled);
     const std::string kv_note =
         kv_host_vmm_ ? " (" + std::to_string(spilled) + " of " + std::to_string(globals) + " global layers in host NUMA VMM)" : std::string();
-    const uint64_t host_bytes = host_weight_bytes_ + spill_host_bytes_;
+    const uint64_t host_embd = host_weight_bytes_ + host_embedding_bytes_;
+    const uint64_t host_bytes = host_embd + spill_host_bytes_;
     if (host_bytes > 0) {
-        std::string where = host_weight_bytes_ > 0 ? "token_embd mapped" : "";
+        std::string where = host_embd > 0 ? "token_embd mapped" : "";
         if (spill_host_bytes_ > 0) {
             if (!where.empty()) where += " + ";
             where += std::to_string(g.n_layers - resident_) + " layers streamed";
