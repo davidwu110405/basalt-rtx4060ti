@@ -253,6 +253,7 @@ struct DraftOps {
             kernels::wgemm::Call c;
             c.fmt = kernels::wgemm::Format::Nvfp4;
             c.K = g.n_embd;
+            c.n = 0;
             if (L.stq_q.blob) stq_dense_gemm(dense_of(L.stq_q), a, true, q, L.stq_q.rows, R, *stq, s);
             else c.m[c.n++] = mat(L.q, q, L.q.rows);
             if (L.stq_k.blob) stq_dense_gemm(dense_of(L.stq_k), a, true, k, L.stq_k.rows, R, *stq, s);
@@ -274,7 +275,7 @@ struct DraftOps {
     void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         if (L.gate.native) return native_glu(L.gate, L.up, a, hbuf, h, R, s);
-        if (L.stq_gate.blob) {
+        if (L.stq_gate.blob && L.stq_up.blob) {
             if (L.stq_down.blob) {
                 mlp_in = a;
                 return;
@@ -298,6 +299,7 @@ struct DraftOps {
             kernels::wgemm::Call c;
             c.fmt = kernels::wgemm::Format::Nvfp4;
             c.K = g.n_embd;
+            c.n = 0;
             if (L.stq_k.blob) stq_dense_gemm(dense_of(L.stq_k), a, true, k, L.stq_k.rows, n, *stq, s);
             else c.m[c.n++] = mat(L.k, k, L.k.rows);
             if (L.stq_v.blob) stq_dense_gemm(dense_of(L.stq_v), a, true, v, L.stq_v.rows, n, *stq, s);
