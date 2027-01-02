@@ -279,7 +279,7 @@ struct DraftOps {
                 mlp_in = a;
                 return;
             }
-            stq_dense_swiglu(dense_of(L.stq_gate), dense_of(L.stq_up), a, true, nullptr, static_cast<uint16_t*>(hbuf), R, *stq, s);
+            stq_dense_swiglu(dense_of(L.stq_gate), dense_of(L.stq_up), a, true, static_cast<uint16_t*>(hbuf), nullptr, R, *stq, s);
             return;
         }
         kernels::wgemm::Call c;
@@ -305,7 +305,6 @@ struct DraftOps {
             if (c.n > 0) run(c, a, n);
             return;
         }
-        const DraftLayer& L = w.layers[(size_t) l];
         if (L.k.native) {
             native_product(L.k, a, k, L.k.rows, n, s);
             return native_product(L.v, nullptr, v, L.v.rows, n, s);
