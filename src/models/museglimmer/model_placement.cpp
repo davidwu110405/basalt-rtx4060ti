@@ -157,7 +157,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.weights = pl.gpu_weights;
         c.reserve = pl.reserve;
         c.kv_full = pl.conv;
-        p.host.pinned = pl.host_embedding;
+        p.host.pinned = pl.host_embedding + pl.host_draft_selectors;
         free_b = c.free > c.weights ? c.free - c.weights : 0;
         if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
             kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor,

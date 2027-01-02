@@ -131,6 +131,24 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     return p;
 }
 
+void* MuseGlimmerModel::host_mapped_buf(uint64_t bytes, void*& dev_ptr) {
+    const core::OnDevice on(load_dev_);
+    host_bufs_.reserve(host_bufs_.size() + 1);
+    void* hp = nullptr;
+    // A failed mapping falls back to device weights. A successful cudaMalloc does not clear the pin error.
+    if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (cudaHostGetDevicePointer(&dev_ptr, hp, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFreeHost(hp);
+        return nullptr;
+    }
+    host_bufs_.push_back(hp);
+    return hp;
+}
+
 // A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
@@ -446,7 +464,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
     load_dev_ = device_;
-    if (req.draft && g.draft.layers > 0 && !load_drafter(head_reads, head_file, err)) return fail(err);
+    if (req.draft && g.draft.layers > 0 && !load_drafter(head_reads, head_file, err, placement.map_draft_selectors_host)) return fail(err);
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
     // every card
     {
@@ -862,10 +880,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           globals - spilled, globals, spilled);
     const std::string kv_note =
         kv_host_vmm_ ? " (" + std::to_string(spilled) + " of " + std::to_string(globals) + " global layers in host NUMA VMM)" : std::string();
-    const uint64_t host_embd = host_weight_bytes_ + host_embedding_bytes_;
+    const uint64_t host_embd = host_weight_bytes_ + host_embedding_bytes_ + host_selector_bytes_;
     const uint64_t host_bytes = host_embd + spill_host_bytes_;
     if (host_bytes > 0) {
-        std::string where = host_embd > 0 ? "token_embd mapped" : "";
+        std::string where = (host_weight_bytes_ + host_embedding_bytes_) > 0 ? "token_embd mapped" : "";
+        if (host_selector_bytes_ > 0) where += (where.empty() ? "" : " + ") + std::string("selectors mapped");
         if (spill_host_bytes_ > 0) {
             if (!where.empty()) where += " + ";
             where += std::to_string(g.n_layers - resident_) + " layers streamed";
