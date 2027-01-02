@@ -168,14 +168,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             }
         }
         const auto need_with = [&](int slots) {
-            const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, slots);
+            const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm,
+                                             slots, false, false, 0, pack.stq_drafter(), pack.drafter_blas);
             return sh + c.reserve + c.kv_full;
         };
         shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran, 0, -1, true, kv_host_vmm);
         alloc_slots = !kv_host_vmm ? 0
                       : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
                       : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
-        shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
+        shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm,
+                              alloc_slots, false, false, 0, pack.stq_drafter(), pack.drafter_blas);
         c.workspace = shared;
         need = shared + c.reserve + c.kv_full;
         globals = global_layers(g);

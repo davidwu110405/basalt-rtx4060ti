@@ -297,10 +297,14 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
-                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split, uint64_t slack) {
+                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split, uint64_t slack,
+                      bool has_stq_drafter, bool drafter_blas) {
     Pack p;
     p.geo = g;
-    p.has_stq = has_stq;
+    p.has_stq = has_stq || has_stq_drafter;
+    p.has_stq_trunk = has_stq;
+    p.has_stq_drafter = has_stq_drafter;
+    p.drafter_blas = drafter_blas;
     p.mx8 = mx8;
     // Beside them: kernel modules, cuBLAS, stream resources, and with several slots what the others hold before their first
     // cells (logits, rings, window graphs), which no plan counts. A lone session on one card used under 64 MiB of it at 256K
@@ -541,11 +545,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!native_layers_dev_) return fail("out of device memory for the layer slabs");
         }
     }
-    if (pack_.has_stq) {
+    if (pack_.stq_trunk()) {
         for (int c = 0; c < cut_.cards(); ++c) {
             const core::OnDevice on(device_of(c));
             stq_dense_prepare_device();
         }
+    } else if (has_drafter() && pack_.stq_drafter()) {
+        const core::OnDevice on(device_of(0));
+        stq_dense_prepare_device();
     }
     load_dev_ = device_;
     if (adapters() != nullptr) {
@@ -590,7 +597,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           (double) vis_.weights_bytes() / (double) kGiB, vis_.weights_pinned() ? "page-locked" : "pageable",
                           (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8, 0, cut_.split()) / (double) kGiB);
+                          (double) PromptPath::bytes(g, has_drafter(), pack_.stq_trunk(), stage_cells, pack_.mx8, 0, cut_.split(),
+                                                     pack_.stq_drafter(), pack_.drafter_blas) /
+                              (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
@@ -759,8 +768,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     pool_spares_ = {spare + vision_extra};
     const auto one_conv_with = [&](int alloc_slots) {
         const uint64_t slack = (map_embd_host || placement.map_embd_host) ? kTightSharedSlack : kSharedSlack;
-        return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), kv_host_vmm_,
-                            alloc_slots, false, false, slack) +
+        return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, verify_rows(), kv_host_vmm_,
+                            alloc_slots, false, false, slack, pack_.stq_drafter(), pack_.drafter_blas) +
                spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
@@ -775,7 +784,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         // Whether every cell fits in VRAM with `free` bytes there, beside the chunk's buffers and rings.
         const auto all_fit = [&](uint64_t free) {
             return device_kv_fits(kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran), kv_floor_,
-                                  shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0),
+                                  shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8,
+                                               verify_rows(), false, 0, false, false, 0, pack_.stq_drafter(), pack_.drafter_blas),
                                   spare + vision_extra, kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows()), free);
         };
         pick_chunk();
@@ -843,7 +853,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                            least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
                            host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
-    const char* fmt = pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : g.native ? "GGUF" : "NVFP4";
+    const char* fmt = pack_.stq_trunk() ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : g.native ? "GGUF" : "NVFP4";
     const int globals = global_layers(g), spilled = host_vmm_layers();
     if (kv_auto && !kv_host_vmm_)
         basalt::log::info("basalt museglimmer", "host-VMM auto: the whole KV fits, all %d global layers in VRAM", globals);
@@ -990,7 +1000,8 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
     const uint64_t region = vision::region_bytes(vg);
-    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq, stage_cells, pack.mx8, 0, split);
+    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.stq_trunk(), stage_cells, pack.mx8, 0, split,
+                                            pack.stq_drafter(), pack.drafter_blas);
     return region > lent ? region - lent : 0;
 }
 
